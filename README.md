@@ -77,4 +77,4 @@ Replace `<absolute-path-to>` with the full path to your build directory. This co
 
 ---
 
-*The MCP server now uses a real yfinance backend via FastAPI. You can extend endpoints in both the Python and TypeScript code as needed.*
+
