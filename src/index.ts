@@ -2,6 +2,71 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import yahooFinance from "yahoo-finance2";
+yahooFinance.suppressNotices(['ripHistorical']);
+
+// Simple in-memory cache with TTL
+type CacheEntry = { value: any; expires: number };
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const cache = new Map<string, CacheEntry>();
+import * as fs from "fs";
+import * as path from "path";
+import { fileURLToPath } from "url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const CACHE_SNAPSHOT_PATH = path.resolve(__dirname, "..", "cache_snapshot.json");
+
+function loadCacheFromDisk() {
+  try {
+    if (fs.existsSync(CACHE_SNAPSHOT_PATH)) {
+      const raw = fs.readFileSync(CACHE_SNAPSHOT_PATH, "utf8");
+      const obj = JSON.parse(raw);
+      for (const [key, entry] of Object.entries(obj)) {
+        // Type guard for CacheEntry
+        if (
+          typeof entry === "object" && entry !== null &&
+          "expires" in entry && typeof (entry as any).expires === "number" &&
+          "value" in entry
+        ) {
+          const cacheEntry = entry as CacheEntry;
+          if (cacheEntry.expires > Date.now()) {
+            cache.set(key, cacheEntry);
+          }
+        }
+      }
+    }
+  } catch (e) {
+    console.warn("Failed to load cache snapshot:", e);
+  }
+}
+
+function saveCacheToDisk() {
+  try {
+    // Only save non-expired entries
+    const obj: Record<string, CacheEntry> = {};
+    for (const [key, entry] of cache.entries()) {
+      if (entry.expires > Date.now()) {
+        obj[key] = entry;
+      }
+    }
+    fs.writeFileSync(CACHE_SNAPSHOT_PATH, JSON.stringify(obj, null, 2), "utf8");
+  } catch (e) {
+    console.warn("Failed to save cache snapshot:", e);
+  }
+}
+
+function getCache(key: string): any | undefined {
+  const entry = cache.get(key);
+  if (entry && entry.expires > Date.now()) {
+    return entry.value;
+  }
+  cache.delete(key);
+  return undefined;
+}
+
+function setCache(key: string, value: any) {
+  cache.set(key, { value, expires: Date.now() + CACHE_TTL_MS });
+}
 
 yahooFinance.suppressNotices(['ripHistorical']);
 
@@ -12,15 +77,20 @@ async function getPrice(
   end: string,
   timeframe: "1d" | "1wk" | "1mo" = "1d"
 ): Promise<{ date: string[]; close: number[] }> {
+  const cacheKey = `price:${stock}:${start}:${end}:${timeframe}`;
+  const cached = getCache(cacheKey);
+  if (cached) return cached;
   const result = await yahooFinance.historical(stock, {
     period1: start,
     period2: end,
     interval: timeframe
   });
-  return {
+  const value = {
     date: result.map((entry: any) => (entry.date instanceof Date ? entry.date.toISOString() : entry.date)),
     close: result.map((entry: any) => entry.close)
   };
+  setCache(cacheKey, value);
+  return value;
 }
 
 // Fetch OHLCV data for a stock index between start and end dates using yahoo-finance2
@@ -30,12 +100,15 @@ async function getOHLCV(
   end: string,
   timeframe: "1d" | "1wk" | "1mo" = "1d"
 ): Promise<{ date: string[]; open: number[]; high: number[]; low: number[]; close: number[]; volume: number[] }> {
+  const cacheKey = `ohlcv:${index}:${start}:${end}:${timeframe}`;
+  const cached = getCache(cacheKey);
+  if (cached) return cached;
   const result = await yahooFinance.historical(index, {
     period1: start,
     period2: end,
     interval: timeframe
   });
-  return {
+  const value = {
     date: result.map((entry: any) => (entry.date instanceof Date ? entry.date.toISOString() : entry.date)),
     open: result.map((entry: any) => entry.open),
     high: result.map((entry: any) => entry.high),
@@ -43,77 +116,139 @@ async function getOHLCV(
     close: result.map((entry: any) => entry.close),
     volume: result.map((entry: any) => entry.volume)
   };
+  setCache(cacheKey, value);
+  return value;
 }
 
 // Fetch all available tickers (yahoo-finance2 does not provide a full list, so return a static example or implement as needed)
 async function getAllTickers(): Promise<string[]> {
+  const cacheKey = `all_tickers`;
+  const cached = getCache(cacheKey);
+  if (cached) return cached;
   // Example: return a static list or fetch from a maintained list
-  return ["AAPL", "MSFT", "GOOG", "AMZN", "TSLA"];
+  const value = ["AAPL", "MSFT", "GOOG", "AMZN", "TSLA"];
+  setCache(cacheKey, value);
+  return value;
 }
 
 // Fetch company info for a given ticker using yahoo-finance2
 async function getCompanyInfo(ticker: string): Promise<any> {
-  return await yahooFinance.quoteSummary(ticker, { modules: ["assetProfile", "summaryProfile", "price"] });
+  const cacheKey = `company_info:${ticker}`;
+  const cached = getCache(cacheKey);
+  if (cached) return cached;
+  const value = await yahooFinance.quoteSummary(ticker, { modules: ["assetProfile", "summaryProfile", "price"] });
+  setCache(cacheKey, value);
+  return value;
 }
 
 // Fetch dividend history for a given ticker using yahoo-finance2
 async function getDividends(ticker: string, start: string, end: string): Promise<any[]> {
+  const cacheKey = `dividends:${ticker}:${start}:${end}`;
+  const cached = getCache(cacheKey);
+  if (cached) return cached;
   const result = await yahooFinance.historical(ticker, {
     period1: start,
     period2: end,
     events: "dividends"
   });
+  setCache(cacheKey, result);
   return result;
 }
 
 // Fetch earnings history and upcoming earnings for a given ticker using yahoo-finance2
 async function getEarnings(ticker: string): Promise<any> {
-  return await yahooFinance.quoteSummary(ticker, { modules: ["earnings"] });
+  const cacheKey = `earnings:${ticker}`;
+  const cached = getCache(cacheKey);
+  if (cached) return cached;
+  const value = await yahooFinance.quoteSummary(ticker, { modules: ["earnings"] });
+  setCache(cacheKey, value);
+  return value;
 }
 
 // Fetch P/E ratio for a given ticker using yahoo-finance2
 async function getPERatio(ticker: string): Promise<any> {
+  const cacheKey = `pe_ratio:${ticker}`;
+  const cached = getCache(cacheKey);
+  if (cached) return cached;
   const quote = await yahooFinance.quoteSummary(ticker, { modules: ["summaryDetail"] });
-  return quote.summaryDetail?.trailingPE ?? null;
+  const value = quote.summaryDetail?.trailingPE ?? null;
+  setCache(cacheKey, value);
+  return value;
 }
 
 // Fetch analyst recommendations for a given ticker using yahoo-finance2
 async function getAnalystRecommendations(ticker: string): Promise<any> {
-  return await yahooFinance.quoteSummary(ticker, { modules: ["recommendationTrend"] });
+  const cacheKey = `analyst_recommendations:${ticker}`;
+  const cached = getCache(cacheKey);
+  if (cached) return cached;
+  const value = await yahooFinance.quoteSummary(ticker, { modules: ["recommendationTrend"] });
+  setCache(cacheKey, value);
+  return value;
 }
 
 // Fetch financials (income statement, balance sheet, cash flow) for a given ticker using yahoo-finance2
 async function getFinancials(ticker: string): Promise<any> {
-  return await yahooFinance.quoteSummary(ticker, { modules: ["incomeStatementHistory", "balanceSheetHistory", "cashflowStatementHistory"] });
+  const cacheKey = `financials:${ticker}`;
+  const cached = getCache(cacheKey);
+  if (cached) return cached;
+  const value = await yahooFinance.quoteSummary(ticker, { modules: ["incomeStatementHistory", "balanceSheetHistory", "cashflowStatementHistory"] });
+  setCache(cacheKey, value);
+  return value;
 }
 
 // Fetch recent news headlines for a given ticker using yahoo-finance2
 // Now uses X (formerly Twitter) API v2 to fetch relevant posts
 // See https://docs.x.com/overview for API documentation
 async function getNews(ticker: string): Promise<any> {
+  const cacheKey = `news:${ticker}`;
+  const cached = getCache(cacheKey);
+  if (cached) return cached;
   // Use Reddit's free API to fetch recent posts about the ticker
   const endpointUrl = `https://www.reddit.com/search.json?q=${encodeURIComponent(ticker)}&limit=10&sort=new`;
+  // Simple sentiment analysis based on keywords
+  function analyzeSentiment(text: string): "buy" | "sell" | "hold" | "neutral" {
+    const lower = text.toLowerCase();
+    if (/(buy|bull|long|upside|strong buy|accumulate)/.test(lower)) return "buy";
+    if (/(sell|bear|short|downside|reduce|exit)/.test(lower)) return "sell";
+    if (/(hold|wait|neutral|sideways)/.test(lower)) return "hold";
+    return "neutral";
+  }
+  // Finance-focused subreddits for extra relevance
+  const financeSubs = ["stocks", "investing", "wallstreetbets", "StockMarket", "NvidiaStock", "AI_Stocks", "ETFs", "quantfinance", "portfolios", "fintech"];
   try {
     const response = await fetch(endpointUrl);
     if (!response.ok) {
       throw new Error(`Reddit API error: ${response.status} ${response.statusText}`);
     }
     const data = await response.json();
-    // Format Reddit posts as news items
-    const news = (data.data.children || []).map((item: any) => {
+    // Format Reddit posts as news items with sentiment and relevance
+    let news = (data.data.children || []).map((item: any) => {
       const post = item.data;
+      const sentiment = analyzeSentiment(post.title);
+      const isFinance = financeSubs.includes(post.subreddit);
       return {
         headline: post.title,
+        content: post.selftext || "",
         date: new Date(post.created_utc * 1000).toISOString(),
         author: post.author,
         subreddit: post.subreddit,
         url: `https://www.reddit.com${post.permalink}`,
-        score: post.score
+        score: post.score,
+        sentiment,
+        isFinance
       };
     });
-    return { ticker, news };
+    // Filter for actionable posts (buy/sell/hold or finance subreddits)
+    news = news.filter((n: any) => n.sentiment !== "neutral" || n.isFinance);
+    // Sort by score and recency
+    news.sort((a: any, b: any) => b.score - a.score || (new Date(b.date).getTime() - new Date(a.date).getTime()));
+    const value = { ticker, news };
+    setCache(cacheKey, value);
+    return value;
   } catch (e: any) {
-    return { ticker, news: [], error: e.message || String(e) };
+    const value = { ticker, news: [], error: e.message || String(e) };
+    setCache(cacheKey, value);
+    return value;
   }
 }
 
@@ -498,6 +633,13 @@ async function handleMcpRequest(req: any) {
 }
 
 async function main() {
+  // Load cache snapshot from disk before starting server
+  loadCacheFromDisk();
+
+  // Save cache snapshot every n minutes
+  const SNAPSHOT_INTERVAL_MINUTES = 5; // Change this value as needed
+  setInterval(saveCacheToDisk, SNAPSHOT_INTERVAL_MINUTES * 60 * 1000);
+
   const transport = new StdioServerTransport();
   console.log("Quant Stock MCP Server running on stdio");
 
