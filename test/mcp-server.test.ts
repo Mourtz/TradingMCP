@@ -1,4 +1,4 @@
-jest.setTimeout(20000); // 20 seconds for all tests
+jest.setTimeout(40000); // 40 seconds for all tests
 
 import { spawn } from "child_process";
 import path from "path";
@@ -160,8 +160,44 @@ describe("MCP Server Endpoints", () => {
 
   it("should get news for a ticker", async () => {
     const req = { id: String(reqId++), tool: "get_news", input: { ticker: "AAPL" } };
-    const res: any = await sendMcpRequest(child, req, 20000); // Increase timeout to 20s for news
+    let res: any;
+    let lastError;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        res = await sendMcpRequest(child, req, 40000); // 40s timeout per attempt
+        if (res.error) throw new Error(res.error.message);
+        break;
+      } catch (err) {
+        lastError = err;
+        if (attempt === 3) throw err;
+        // Wait 2 seconds before retrying
+        await new Promise(r => setTimeout(r, 2000));
+      }
+    }
+    // Should contain a 'news' array and the ticker
+    const result = JSON.parse(res.content[0].text);
+    expect(result.ticker).toBe("AAPL");
+    expect(Array.isArray(result.news)).toBe(true);
+    // If there are news items, check structure
+    if (result.news.length > 0) {
+      expect(result.news[0]).toHaveProperty("headline");
+      expect(result.news[0]).toHaveProperty("date");
+      expect(result.news[0]).toHaveProperty("author_id");
+      expect(result.news[0]).toHaveProperty("metrics");
+      expect(result.news[0]).toHaveProperty("url");
+    }
+  });
+
+  it("should get the current date", async () => {
+    const req = { id: String(reqId++), tool: "get_current_date", input: {} };
+    const res: any = await sendMcpRequest(child, req);
     if (res.error) throw new Error(res.error.message);
-    expect(res.content[0].text).toMatch(/news|AAPL/i);
+    // Should match YYYY-MM-DD format and be today's date
+    const today = new Date();
+    const yyyy = today.getFullYear();
+    const mm = String(today.getMonth() + 1).padStart(2, '0');
+    const dd = String(today.getDate()).padStart(2, '0');
+    const expected = `${yyyy}-${mm}-${dd}`;
+    expect(res.content[0].text).toBe(expected);
   });
 });

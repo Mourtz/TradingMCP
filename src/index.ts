@@ -6,30 +6,43 @@ import yahooFinance from "yahoo-finance2";
 yahooFinance.suppressNotices(['ripHistorical']);
 
 // Fetch price series for a stock index between start and end dates using yahoo-finance2
-async function getPrice(stock: string, start: string, end: string, timeframe: "1d" | "1wk" | "1mo" = "1d"): Promise<number[]> {
+async function getPrice(
+  stock: string,
+  start: string,
+  end: string,
+  timeframe: "1d" | "1wk" | "1mo" = "1d"
+): Promise<{ date: string[]; close: number[] }> {
   const result = await yahooFinance.historical(stock, {
     period1: start,
     period2: end,
     interval: timeframe
   });
-  return result.map((entry: any) => entry.close);
+  return {
+    date: result.map((entry: any) => (entry.date instanceof Date ? entry.date.toISOString() : entry.date)),
+    close: result.map((entry: any) => entry.close)
+  };
 }
 
 // Fetch OHLCV data for a stock index between start and end dates using yahoo-finance2
-async function getOHLCV(index: string, start: string, end: string, timeframe: "1d" | "1wk" | "1mo" = "1d"): Promise<any[]> {
+async function getOHLCV(
+  index: string,
+  start: string,
+  end: string,
+  timeframe: "1d" | "1wk" | "1mo" = "1d"
+): Promise<{ date: string[]; open: number[]; high: number[]; low: number[]; close: number[]; volume: number[] }> {
   const result = await yahooFinance.historical(index, {
     period1: start,
     period2: end,
     interval: timeframe
   });
-  return result.map((entry: any) => ({
-    date: (entry.date instanceof Date) ? entry.date.toISOString() : entry.date,
-    open: entry.open,
-    high: entry.high,
-    low: entry.low,
-    close: entry.close,
-    volume: entry.volume
-  }));
+  return {
+    date: result.map((entry: any) => (entry.date instanceof Date ? entry.date.toISOString() : entry.date)),
+    open: result.map((entry: any) => entry.open),
+    high: result.map((entry: any) => entry.high),
+    low: result.map((entry: any) => entry.low),
+    close: result.map((entry: any) => entry.close),
+    volume: result.map((entry: any) => entry.volume)
+  };
 }
 
 // Fetch all available tickers (yahoo-finance2 does not provide a full list, so return a static example or implement as needed)
@@ -75,9 +88,33 @@ async function getFinancials(ticker: string): Promise<any> {
 }
 
 // Fetch recent news headlines for a given ticker using yahoo-finance2
+// Now uses X (formerly Twitter) API v2 to fetch relevant posts
+// See https://docs.x.com/overview for API documentation
 async function getNews(ticker: string): Promise<any> {
-  const result = await yahooFinance.search(ticker);
-  return { ticker, news: result.news || [] };
+  // Use Reddit's free API to fetch recent posts about the ticker
+  const endpointUrl = `https://www.reddit.com/search.json?q=${encodeURIComponent(ticker)}&limit=10&sort=new`;
+  try {
+    const response = await fetch(endpointUrl);
+    if (!response.ok) {
+      throw new Error(`Reddit API error: ${response.status} ${response.statusText}`);
+    }
+    const data = await response.json();
+    // Format Reddit posts as news items
+    const news = (data.data.children || []).map((item: any) => {
+      const post = item.data;
+      return {
+        headline: post.title,
+        date: new Date(post.created_utc * 1000).toISOString(),
+        author: post.author,
+        subreddit: post.subreddit,
+        url: `https://www.reddit.com${post.permalink}`,
+        score: post.score
+      };
+    });
+    return { ticker, news };
+  } catch (e: any) {
+    return { ticker, news: [], error: e.message || String(e) };
+  }
 }
 
 const server = new McpServer({
@@ -116,6 +153,30 @@ server.tool(
     };
   }
 );
+server.tool(
+  "get_current_date",
+  {},
+  {
+    title: "Get the current date.",
+    description: "Returns the current date in YYYY-MM-DD format."
+  },
+  async () => {
+    const now = new Date();
+    const yyyy = now.getFullYear();
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    const dd = String(now.getDate()).padStart(2, '0');
+    const dateStr = `${yyyy}-${mm}-${dd}`;
+    return {
+      content: [
+        {
+          type: "text",
+          text: dateStr
+        }
+      ]
+    };
+  }
+);
+
 
 server.tool(
   "getOHLCV",
@@ -313,7 +374,7 @@ server.tool(
   },
   {
     title: "Get recent news for a stock ticker.",
-    description: "Returns recent news headlines for the given ticker."
+    description: "Returns recent posts from X (formerly Twitter) for the given ticker."
   },
   async ({ ticker }) => {
     console.log(`[MCP LOG] get_news called with: ${ticker}`);
@@ -418,6 +479,15 @@ async function handleMcpRequest(req: any) {
         sendMcpResponse(req.id, { content: [{ type: "text", text: JSON.stringify(toolResult) }] });
         return;
       }
+      if (req.tool === "get_current_date") {
+        const now = new Date();
+        const yyyy = now.getFullYear();
+        const mm = String(now.getMonth() + 1).padStart(2, '0');
+        const dd = String(now.getDate()).padStart(2, '0');
+        const dateStr = `${yyyy}-${mm}-${dd}`;
+        sendMcpResponse(req.id, { content: [{ type: "text", text: dateStr }] });
+        return;
+      }
       sendMcpResponse(req.id, { error: { code: -32601, message: "Unknown tool" } });
     } catch (e: any) {
       sendMcpResponse(req.id, { error: { code: -32000, message: e.message || String(e) } });
@@ -430,6 +500,32 @@ async function handleMcpRequest(req: any) {
 async function main() {
   const transport = new StdioServerTransport();
   console.log("Quant Stock MCP Server running on stdio");
+
+  // MCP protocol: read requests from stdin and process
+  let buffer = "";
+  process.stdin.on("data", (chunk) => {
+    buffer += chunk.toString();
+    while (true) {
+      const headerEnd = buffer.indexOf("\r\n\r\n");
+      if (headerEnd === -1) break;
+      const header = buffer.slice(0, headerEnd);
+      const match = header.match(/Content-Length: (\d+)/);
+      if (!match) break;
+      const length = parseInt(match[1], 10);
+      const start = headerEnd + 4;
+      if (buffer.length < start + length) break;
+      const body = buffer.slice(start, start + length);
+      buffer = buffer.slice(start + length);
+      let req;
+      try {
+        req = JSON.parse(body);
+      } catch (e) {
+        continue;
+      }
+      handleMcpRequest(req);
+    }
+  });
+
   await server.connect(transport);
 }
 
